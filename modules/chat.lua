@@ -193,9 +193,15 @@ pfUI:RegisterModule("chat", "vanilla:tbc", function ()
 
   -- 在玩家进入世界时也更新一次
   local function UpdatePartyLevelsOnLogin()
-    C_Timer.After(5, function() -- 延迟5秒确保数据加载完成
+    -- ⛔ 无 ClassicAPI 时 C_Timer 为 nil（1.12 原生没有），裸调会报
+    --   "attempt to index global 'C_Timer'"。降级：直接同步更新（不做 5 秒延迟）。
+    if _G.C_Timer and _G.C_Timer.After then
+      _G.C_Timer.After(5, function() -- 延迟5秒确保数据加载完成
+        partyLevelUpdateFrame:GetScript("OnEvent")(partyLevelUpdateFrame, "PLAYER_ENTERING_WORLD")
+      end)
+    else
       partyLevelUpdateFrame:GetScript("OnEvent")(partyLevelUpdateFrame, "PLAYER_ENTERING_WORLD")
-    end)
+    end
   end
 
   -- 注册进入世界事件
@@ -913,6 +919,55 @@ pfUI:RegisterModule("chat", "vanilla:tbc", function ()
   local r,g,b = strsplit(",", C.chat.text.unknowncolor)
   local unknowncolorhex = rgbhex(r,g,b)
 
+  --================= ClassicAPI 接入（可选，缺失时全量降级） =================--
+  -- ClassicAPI.dll 用 C_PlayerCache 维护一份「服务器告诉过客户端的名字」缓存：
+  -- 队伍/团队（离队、跨区域也在）、附近的人、好友（含离线）、本次会话里说过话的所有人，
+  -- 打开持久缓存后还跨登录保留。于是「已知名字 → 职业/种族」变成一次 C 侧查询，
+  -- 聊天框不必再为每个陌生名字去发 /who，也不依赖 pfUI 自己的扫描缓存。
+  -- 全部可选：DLL 不在时 capi.* 为 nil，下面每处调用都退回原有逻辑。
+  local capi = {
+    cache  = _G.C_PlayerCache,
+    byGUID = _G.GetPlayerInfoByGUID,
+    who    = _G.C_FriendList,
+    guid   = _G.GetCurrentChatGUID,
+  }
+  if not capi.cache and _G.ClassicAPI then capi.cache = _G.ClassicAPI.C_PlayerCache end
+  if type(capi.cache) ~= "table" then capi.cache = nil end
+  if type(capi.who) ~= "table" then capi.who = nil end
+  if type(capi.byGUID) ~= "function" then capi.byGUID = nil end
+  if type(capi.guid) ~= "function" then capi.guid = nil end
+
+  -- 名字 → englishClass, localizedRace；查不到返回 nil,nil。
+  -- 绝不把非法参数塞给 C 侧（名字必须是 2 字符以上的字符串）。「Name-Realm」也支持，
+  -- 调用方负责「先完整名、再短名」的回退。
+  -- 助手一律挂 capi 表而不是各自一个 upvalue：AddMessage 已经贴着 32 upvalue 上限，
+  -- 多三个 local 就是三个 upvalue，挂表里只多一个。
+  function capi.infoByName(name)
+    if C.chat.text.capi == "0" then return nil, nil end
+    if not capi.cache or type(name) ~= "string" or string.len(name) < 2 then return nil, nil end
+    local _, englishClass, localizedRace = capi.cache.GetPlayerInfoByName(name)
+    if not englishClass then return nil, nil end
+    return englishClass, localizedRace
+  end
+
+  -- GUID → englishClass, localizedRace。GUID 来自 ClassicAPI 补的 arg12 / GetCurrentChatGUID，
+  -- 比从「|Hplayer:」链接里反推可靠（跨服重名、名字里带特殊字符都不会认错）。
+  function capi.infoByGUID(guid)
+    if C.chat.text.capi == "0" then return nil, nil end
+    if not capi.byGUID or type(guid) ~= "string" or guid == "" then return nil, nil end
+    local _, englishClass, localizedRace = capi.byGUID(guid)
+    if not englishClass then return nil, nil end
+    return englishClass, localizedRace
+  end
+
+  -- 把玩家名/服务器名里的模式字符转义，才能拼进 string.gsub 的 pattern。
+  -- 典型反例：跨服名「Name-Realm」里的 "-" 是「lazy 重复」后缀，
+  -- 直接拼进 "|Hplayer:"..name.."|h..." 会让整条替换静默失效（名字拿不到颜色）。
+  function capi.esc(str)
+    if type(str) ~= "string" then return "" end
+    return (string.gsub(str, "([%(%)%.%%%+%-%*%?%[%]%^%$])", "%%%1"))
+  end
+
   --================= WSR大神匿名修改 =================--
   -- 等级/职业获取策略：/who 优先（静默查询，绝不弹窗），pfUI 自有缓存
   -- （队伍/公会/好友/DB）作为即时显示与「服务器限流」时的降级回退。
@@ -1014,23 +1069,809 @@ pfUI:RegisterModule("chat", "vanilla:tbc", function ()
     local minGap = who_query.lastWhoFailed and 35 or 30
     if currentTime - who_query.lastWhoQuery < minGap then return end
 
+    who_query.lastWhoQuery = currentTime
+    -- 只用于诊断：本次加载后到底尝试过几次（throttle 之外真正走到发查询的才计）
+    who_query.tries = (who_query.tries or 0) + 1
+
+    -- 发查询：有 ClassicAPI 就走 C_FriendList.SendWhoQueryByName —— 它自带服务器同款
+    -- 5 秒冷却，且完全不产生聊天输出（既没有逐行结果，也没有「共计N个玩家」），
+    -- 失败（冷却中 / 查询系统未就绪）直接返 false。此时放弃这一次：不置 pending、
+    -- 不开静默窗口，否则会白等 5 秒超时才复位。
+    -- 退回原生路径时仍是 SetWhoToUI(1) + SendWho("n-"..name) 的老套路。
+    local sent = true
+    if capi.who and capi.who.SendWhoQueryByName and C.chat.text.capi ~= "0" then
+      sent = capi.who.SendWhoQueryByName(real) and true or false
+    else
+      SetWhoToUI(1)
+      SendWho("n-" .. real)
+    end
+
+    if not sent then
+      who_query.pending = false
+      who_query.silentName = nil
+      who_query.silentTail = 0
+      return
+    end
+
     who_query.pending = true
     who_query.queryStart = currentTime
-    who_query.lastWhoQuery = currentTime
     who_query.lastWhoFailed = false
     -- 打开 AddMessage 静默过滤窗口：自动查询进行期间(pending)及收到响应后 1 秒尾巴内，
     -- chat 入口的「<player> | <...>」与「共计N个玩家」系统消息会被吞掉。手动 /who 查询
     -- 从不置 pending，因此照常显示，不会被此逻辑误吞。
+    -- （ClassicAPI 路径本来就没有聊天输出，这里保留只为原生路径与旧版 DLL 兜底。）
     who_query.silentUntil = currentTime + 8
     who_query.silentName = real
     who_query.silentTail = 0
 
-    -- 静默查询：SetWhoToUI(1) 把结果导向好友面板（不进聊天框）；
     -- 同时临时禁用 FriendsFrame_OnEvent，避免结果填充/弹窗。两个出口（WHO_LIST_UPDATE / 超时）
     -- 可靠恢复，不依赖 C_Timer（此前不可靠会导致友面板永久损坏需小退）。
     _G.FriendsFrame_OnEvent = function() end
-    SetWhoToUI(1)
-    SendWho("n-" .. real)
+  end
+
+  -- /pfcapi — ClassicAPI 接入诊断与开关。
+  -- 只打印各 API 的原始返回值，不做推断：先看 DLL 到底给了什么，再决定要不要动逻辑。
+  _G["SLASH_PFCAPI1"] = "/pfcapi"
+  _G["SLASH_PFCAPI2"] = "/pfchatapi"
+  SlashCmdList["PFCAPI"] = function(msg)
+    local function say(str)
+      DEFAULT_CHAT_FRAME:AddMessage("|cff33ffccpfUI|r: " .. tostring(str))
+    end
+
+    msg = strtrim(msg or "")
+    local cmd = string.lower(msg)
+
+    -- /pfcapi dump —— 实测 ClassicAPI SettingsPanel 的真实控件树，
+    -- 定位「复选框/滑块/下拉框没被皮肤抓到」的原因（是不是挂在我没猜对的容器下）。
+    -- 用 EnumerateFrames 按父级过滤枚举，绕过 GetChildren 可能不完整/被重写的问题。
+    if cmd == "dump" then
+      local panel = _G.SettingsPanel
+      if not panel then
+        say("SettingsPanel 不存在（ClassicAPI 设置面板没加载？）")
+        return
+      end
+      local sayLn = say
+      -- 关键：ClassicAPI 设置项挂在 SettingsList 的 ScrollBox（WowScrollBoxList）里，
+      -- 是 ScrollBox 数据驱动池化渲染的，GetChildren 枚举不到。这里直接定位 ScrollBox
+      -- 的滚动目标 content frame，打印它下面的真实设置项控件树。
+      sayLn("=== SettingsPanel 静态子级 ===")
+      local function nmOf(f)
+        local ok, n = pcall(function() return f:GetName() end)
+        return ok and n or ""
+      end
+      local function otOf(f)
+        local ok, ot = pcall(function() return f:GetObjectType() end)
+        return ok and ot or "?"
+      end
+      local function shownOf(f)
+        local ok, s = pcall(function() return f:IsShown() end)
+        return ok and s and "+" or "-"
+      end
+      local function directKids(f)
+        local kids = {}
+        local ok, k = pcall(function() return f:GetChildren() end)
+        if ok and k then for _, c in ipairs({k}) do table.insert(kids, c) end end
+        return kids
+      end
+      -- 枚举一个 frame 下所有 Texture 的纹理路径（识别原生控件用的哪张贴图）。
+      local function texPath(f, maxD)
+        local out = {}
+        local function walk(x, d)
+          if not x or d > (maxD or 2) then return end
+          local ot = otOf(x)
+          if ot == "Texture" then
+            local okp, p = pcall(function() return x:GetTexture() end)
+            if okp and p then
+              local _, _, leaf = string.find(p, "([^\\/]+)$")
+              table.insert(out, leaf or p)
+            end
+          end
+          for _, c in ipairs(directKids(x)) do walk(c, d + 1) end
+        end
+        walk(f, 0)
+        return out
+      end
+      local function dumpKids(f, depth, maxD, withTex)
+        if not f or depth > (maxD or 3) then return end
+        for _, c in ipairs(directKids(f)) do
+          local line = string.rep("  ", depth) .. shownOf(c) .. "[" .. otOf(c) .. "]"
+            .. (nmOf(c) ~= "" and (" " .. nmOf(c)) or "")
+          if withTex then
+            local t = texPath(c, 2)
+            if t and table.getn(t) > 0 then
+              line = line .. "  tex={" .. table.concat(t, ",") .. "}"
+            end
+          end
+          sayLn(line)
+          dumpKids(c, depth + 1, maxD, withTex)
+        end
+      end
+      dumpKids(panel, 1, 3)
+      -- ⛔ 关键：设置项 element 是 ScrollBox 数据驱动 + factory 池化创建的，
+      --    GetChildren/GetScrollTarget 都枚举不到，必须用 ScrollBox:EnumerateFrames()。
+      sayLn("=== ScrollBox element 枚举（设置项真实控件）===")
+      local list = panel.Container and panel.Container.SettingsList
+      local sb = list and list.ScrollBox
+      if not sb then
+        sayLn("SettingsList.ScrollBox 不存在")
+      else
+        sayLn("ScrollBox name=" .. nmOf(sb) .. " type=" .. otOf(sb))
+        -- ⛔ 滚动条结构 dump：定位右侧滚动条的真实结构（ScrollBar 类型/名字/箭头按钮/thumb）。
+        local function dumpScrollbar()
+          -- 1) retail ScrollBox:GetScrollBar() 方法
+          if sb.GetScrollBar then
+            local oksb, bar = pcall(sb.GetScrollBar, sb)
+            if oksb and bar then
+              sayLn("  [GetScrollBar] type=" .. otOf(bar) .. " name=" .. nmOf(bar))
+            else
+              sayLn("  [GetScrollBar] 返回 nil")
+            end
+          else
+            sayLn("  [GetScrollBar] 方法不存在")
+          end
+          -- 2) pairs 遍历字段表：列出 panel / list / sb 上所有 frame 类型字段（parentKey 挂载，
+          --    GetChildren 枚举不到，必须靠字段名找滚动条）。
+          local function dumpFieldsOf(f, tag)
+            if not f then return end
+            sayLn("  [" .. tag .. "] pairs 字段（frame 类型）:")
+            local n = 0
+            local ok = pcall(function()
+              for k, v in pairs(f) do
+                if type(v) == "table" and v.GetObjectType then
+                  local oko, ot = pcall(v.GetObjectType, v)
+                  if oko then
+                    sayLn("    ." .. tostring(k) .. " = [" .. ot .. "]"
+                      .. (nmOf(v) ~= "" and (" name=" .. nmOf(v)) or ""))
+                    n = n + 1
+                  end
+                end
+              end
+            end)
+            if n == 0 then sayLn("    (无 frame 字段，或 pairs 遍历不到)") end
+          end
+          dumpFieldsOf(sb, "ScrollBox")
+          dumpFieldsOf(list, "SettingsList")
+          dumpFieldsOf(panel, "SettingsPanel")
+          -- 4) ⛔ 深度 dump 滚动条 Frame 内部结构（字段 + 子级，找 thumb/箭头/轨道）。
+          --    ClassicAPI 滚动条是「Frame 类型 + 匿名」，SkinScrollbar 依赖的名字/GetThumbTexture 全不成立，
+          --    必须看清它的 thumb 是哪个字段/子帧、箭头按钮是哪个 Button、轨道是哪个 Texture。
+          local visitedDeep = {}
+          local function dumpDeep(f, depth)
+            if not f or depth > 5 or visitedDeep[f] then return end
+            visitedDeep[f] = true
+            local ind = string.rep("    ", depth)
+            pcall(function()
+              for k, v in pairs(f) do
+                if type(v) == "table" and type(k) == "string" then
+                  if v.GetObjectType then
+                    local oko, ot = pcall(v.GetObjectType, v)
+                    sayLn(ind .. "  ." .. tostring(k) .. " = [" .. (oko and ot or "?") .. "]"
+                      .. (nmOf(v) ~= "" and (" name=" .. nmOf(v)) or ""))
+                    dumpDeep(v, depth + 1)
+                  elseif v.GetTexture then
+                    local info = ""
+                    pcall(function()
+                      local t = v:GetTexture()
+                      if t then info = info .. " tex=" .. tostring(t) end
+                    end)
+                    pcall(function()
+                      if v.GetAtlas then
+                        local a = v:GetAtlas()
+                        if a then info = info .. " atlas=" .. tostring(a) end
+                      end
+                    end)
+                    pcall(function()
+                      if v.IsShown then
+                        info = info .. (v:IsShown() and " shown" or " hidden")
+                      end
+                    end)
+                    sayLn(ind .. "  ." .. tostring(k) .. " = [Texture]" .. info)
+                  end
+                end
+              end
+            end)
+            for _, c in ipairs(directKids(f)) do
+              sayLn(ind .. "  +[" .. otOf(c) .. "]" .. (nmOf(c) ~= "" and (" " .. nmOf(c)) or ""))
+              dumpDeep(c, depth + 1)
+            end
+          end
+          sayLn("  === list.ScrollBar 深度结构 ===")
+          if list.ScrollBar then
+            sayLn("  list.ScrollBar type=" .. otOf(list.ScrollBar) .. " name=" .. nmOf(list.ScrollBar))
+            dumpDeep(list.ScrollBar, 1)
+          else
+            sayLn("  list.ScrollBar 不存在")
+          end
+          sayLn("  === sb.registeredScrollBar 深度结构 ===")
+          if sb.registeredScrollBar then
+            sayLn("  registeredScrollBar type=" .. otOf(sb.registeredScrollBar) .. " name=" .. nmOf(sb.registeredScrollBar))
+            dumpDeep(sb.registeredScrollBar, 1)
+          else
+            sayLn("  sb.registeredScrollBar 不存在")
+          end
+          -- 3) 递归枚举 sb 子链里所有 ScrollBar/Slider/Button/Texture（找滚动条 + 箭头按钮）
+          local function walkBar(f, depth)
+            if not f or depth > 6 then return end
+            local o = otOf(f)
+            local nm = nmOf(f)
+            if o == "ScrollBar" or o == "Slider" or o == "ScrollFrame" then
+              local thumb = ""
+              if f.GetThumbTexture then
+                local okt, th = pcall(f.GetThumbTexture, f)
+                if okt and th then
+                  local oktx, tx = pcall(function() return th:GetTexture() end)
+                  thumb = " thumb=" .. (oktx and tostring(tx) or "?")
+                end
+              end
+              sayLn("  >> [" .. o .. "] name=" .. nm .. thumb)
+              for _, s in ipairs({ "ScrollUpButton", "ScrollDownButton" }) do
+                local btn = nm ~= "" and _G[nm .. s] or nil
+                if btn then sayLn("     " .. s .. " [" .. otOf(btn) .. "]") end
+              end
+            elseif o == "Button" then
+              local t = texPath(f, 1)
+              if t and table.getn(t) > 0 then
+                sayLn("  >> [Button] name=" .. nm .. " tex={" .. table.concat(t, ",") .. "}")
+              end
+            end
+            for _, c in ipairs(directKids(f)) do walkBar(c, depth + 1) end
+          end
+          walkBar(sb, 0)
+          -- ⛔ dump 滚动条轨道/滑块的 backdrop + 纹理状态（定位黑色背景来源：
+          --   是 SetBackdrop 还是 GetRegions 纹理，以及是否还在 shown）。
+          local function dumpBd(tag, f)
+            if not f then sayLn("  [" .. tag .. "] nil"); return end
+            local parts = {}
+            pcall(function()
+              local okb, bd = f:GetBackdrop()
+              table.insert(parts, "GetBackdrop=" .. (okb and bd and "有" or "无"))
+            end)
+            table.insert(parts, "backdrop子帧=" .. (f.backdrop and "有" or "无"))
+            local regs = {}
+            if f.GetRegions then
+              pcall(function()
+                for _, r in ipairs({ f:GetRegions() }) do
+                  if r and r.GetTexture then
+                    local t = ""
+                    pcall(function() t = tostring(r:GetTexture()) end)
+                    local a = ""
+                    pcall(function() if r.GetAtlas then a = tostring(r:GetAtlas()) end end)
+                    local s = ""
+                    pcall(function() if r.IsShown then s = (r:IsShown() and "+" or "-") end end)
+                    table.insert(regs, s .. (t ~= "nil" and t or a or "nil"))
+                  end
+                end
+              end)
+            end
+            table.insert(parts, "regions={" .. table.concat(regs, ",") .. "}")
+            sayLn("  [" .. tag .. "] " .. table.concat(parts, " "))
+          end
+          if list and list.ScrollBar then
+            dumpBd("ScrollBar(顶层)", list.ScrollBar)
+            dumpBd("ScrollBar.Background", list.ScrollBar.Background)
+            dumpBd("ScrollBar.Track", list.ScrollBar.Track)
+            dumpBd("ScrollBar.registeredScrollBox", list.ScrollBar.registeredScrollBox)
+            if list.ScrollBar.registeredScrollBox and list.ScrollBar.registeredScrollBox.Shadows then
+              dumpBd("ScrollBar.Shadows", list.ScrollBar.registeredScrollBox.Shadows)
+            end
+          end
+        end
+        dumpScrollbar()
+        local n = 0
+        local function dumpOne(frame)
+          n = n + 1
+          sayLn("  elem#" .. n .. " [" .. otOf(frame) .. "]"
+            .. (nmOf(frame) ~= "" and (" " .. nmOf(frame)) or ""))
+          -- 打印 element 的已知 parentKey 子控件 + GetChildren 子链
+          local function field(k)
+            local v = frame[k]
+            if v and v.GetObjectType then
+              local ok2, t2 = pcall(v.GetObjectType, v)
+              if ok2 then return " " .. k .. "=[" .. t2 .. "]" end
+            end
+            return ""
+          end
+          sayLn("    fields:" .. field("Checkbox") .. field("SliderWithSteppers")
+            .. field("Control") .. field("ColorSwatch") .. field("Button"))
+          -- ⛔ dump element 全部 frame 型字段（数字输入框/EditBox 可能是未知字段名，
+          --    光靠上面 5 个已知字段看不到）。
+          local allf = {}
+          pcall(function()
+            for k, v in pairs(frame) do
+              if type(v) == "table" and type(k) == "string" and v.GetObjectType then
+                local oko, ot = pcall(v.GetObjectType, v)
+                if oko then
+                  if k ~= "Checkbox" and k ~= "SliderWithSteppers" and k ~= "Control"
+                    and k ~= "ColorSwatch" and k ~= "Button" then
+                    table.insert(allf, k .. "=[" .. ot .. "]")
+                  end
+                end
+              end
+            end
+          end)
+          if table.getn(allf) > 0 then
+            sayLn("    其它字段: " .. table.concat(allf, " "))
+          end
+          -- 皮肤状态 + 纹理详情（判断皮肤是否生效 + atlas 怎么清）
+          local function texInfo(r)
+            if not r then return nil end
+            local info = {}
+            if r.GetTexture then
+              local okt, t = pcall(r.GetTexture, r)
+              if okt and t then table.insert(info, "tex=" .. tostring(t)) end
+            end
+            if r.GetAtlas then
+              local oka, a = pcall(r.GetAtlas, r)
+              if oka and a then table.insert(info, "atlas=" .. tostring(a)) end
+            end
+            local hasSetAtlas = (r.SetAtlas ~= nil)
+            if hasSetAtlas then table.insert(info, "hasSetAtlas") end
+            if r.IsShown then
+              local oks, s = pcall(r.IsShown, r)
+              if oks then table.insert(info, s and "shown" or "hidden") end
+            end
+            if table.getn(info) > 0 then return table.concat(info, " ") end
+            return nil
+          end
+          local function dumpSkin(tag, v)
+            if not v then return end
+            local parts = {}
+            if v.pfCapiSkin then table.insert(parts, "pfCapiSkin=1") end
+            -- 逐个列出 Normal/Pushed/Highlight/Checked/Disabled 纹理的 atlas/tex/方法
+            for _, m in ipairs({ "Normal", "Pushed", "Highlight", "Checked", "DisabledChecked" }) do
+              local getter = v["Get" .. m .. "Texture"]
+              if getter then
+                local okn, nt = pcall(getter, v)
+                if okn and nt then
+                  local ti = texInfo(nt)
+                  if ti then table.insert(parts, m .. "(" .. ti .. ")") end
+                end
+              end
+            end
+            -- GetRegions 里所有 Texture 的 atlas/tex（含 Solid Texture 占位）
+            if v.GetRegions then
+              local okr, regs = pcall(v.GetRegions, v)
+              if okr and regs then
+                local cnt = 0
+                local texs = {}
+                for _, r in ipairs({regs}) do
+                  if r and r.GetTexture then
+                    cnt = cnt + 1
+                    local ti = texInfo(r)
+                    if ti and table.getn(texs) < 4 then table.insert(texs, ti) end
+                  end
+                end
+                if cnt > 0 then
+                  table.insert(parts, "regions=" .. cnt .. "{" .. table.concat(texs, " | ") .. "}")
+                end
+              end
+            end
+            if table.getn(parts) > 0 then
+              sayLn("    [" .. tag .. "] " .. table.concat(parts, " "))
+            end
+          end
+          dumpSkin("Checkbox", frame.Checkbox)
+          dumpSkin("Control.Dropdown", frame.Control and frame.Control.Dropdown)
+          -- ⛔ dump Control 完整字段：定位步进按钮真实字段名（可能不是 DecrementButton/
+          --   IncrementButton），并 dump 每个 Button 的 Normal atlas（判断 ◀/▶ 方向）。
+          if frame.Control then
+            local cparts = {}
+            pcall(function()
+              for k, v in pairs(frame.Control) do
+                if type(v) == "table" and type(k) == "string" and v.GetObjectType then
+                  local oko, ot = pcall(v.GetObjectType, v)
+                  if oko then
+                    local extra = ""
+                    if ot == "Button" and v.GetNormalTexture then
+                      local okn, nt = pcall(v.GetNormalTexture, v)
+                      if okn and nt then
+                        local ti = texInfo(nt)
+                        if ti then extra = " normal{" .. ti .. "}" end
+                      end
+                    end
+                    table.insert(cparts, k .. "=[" .. ot .. "]" .. extra)
+                  end
+                end
+              end
+            end)
+            if table.getn(cparts) > 0 then
+              sayLn("    [Control] 字段: " .. table.concat(cparts, " "))
+            end
+            -- ⛔ dump 步进按钮/下拉框内部字段（确认自建 pfArrow 是否创建 + backdrop 黑框残留）
+            local function dumpInner(tag, b)
+              if not b then return end
+              local parts = {}
+              pcall(function()
+                for k, v in pairs(b) do
+                  if type(v) == "table" and type(k) == "string" then
+                    if v.GetObjectType then
+                      local oko, ot = pcall(v.GetObjectType, v)
+                      if oko then table.insert(parts, k .. "=[" .. ot .. "]") end
+                    elseif v.GetTexture then
+                      table.insert(parts, k .. "=[Texture]")
+                    end
+                  end
+                end
+              end)
+              if table.getn(parts) > 0 then
+                sayLn("      [" .. tag .. "] 内部: " .. table.concat(parts, " "))
+              else
+                sayLn("      [" .. tag .. "] 内部: (空)")
+              end
+            end
+            dumpInner("DecrementButton", frame.Control.DecrementButton)
+            dumpInner("IncrementButton", frame.Control.IncrementButton)
+            dumpInner("Dropdown", frame.Control.Dropdown)
+          end
+          if frame.SliderWithSteppers then
+            dumpSkin("Slider", frame.SliderWithSteppers.Slider)
+            local sparts = {}
+            pcall(function()
+              for k, v in pairs(frame.SliderWithSteppers) do
+                if type(v) == "table" and type(k) == "string" and v.GetObjectType then
+                  local oko, ot = pcall(v.GetObjectType, v)
+                  if oko then table.insert(sparts, k .. "=[" .. ot .. "]") end
+                end
+              end
+            end)
+            if table.getn(sparts) > 0 then
+              sayLn("    [SliderWithSteppers] 字段: " .. table.concat(sparts, " "))
+            end
+          end
+          -- ⛔ dump 数值输入框（EditBox）状态：确认 legacy backdrop 是否套上
+          --   （GetBackdrop / backdrop 子帧 / 层级 / 尺寸）。
+          if frame.EditBox then
+            local e = frame.EditBox
+            local eparts = {}
+            pcall(function()
+              local okb, bd = e:GetBackdrop()
+              if okb and bd then
+                table.insert(eparts, "GetBackdrop=有")
+              else
+                table.insert(eparts, "GetBackdrop=无")
+              end
+            end)
+            table.insert(eparts, "backdrop子帧=" .. (e.backdrop and "有" or "无"))
+            pcall(function() table.insert(eparts, "level=" .. tostring(e:GetFrameLevel())) end)
+            pcall(function() table.insert(eparts, "size=" .. tostring(e:GetWidth()) .. "x" .. tostring(e:GetHeight())) end)
+            sayLn("    [EditBox] " .. table.concat(eparts, " "))
+          end
+          dumpKids(frame, 1, 3, true)
+        end
+        -- ⛔ EnumerateFrames 返回的迭代器在这个 ClassicAPI 版本里内部报 ipairs nil，
+        --   优先用 ForEachFrame(回调)，没有才降级 EnumerateFrames。
+        if sb.ForEachFrame then
+          local okf, errf = pcall(sb.ForEachFrame, sb, dumpOne)
+          if not okf then sayLn("  ForEachFrame 失败: " .. tostring(errf)) end
+        elseif sb.EnumerateFrames then
+          sayLn("  没有 ForEachFrame，尝试 EnumerateFrames...")
+          local ok, iter = pcall(sb.EnumerateFrames, sb)
+          if ok and iter then
+            local oki, erri = pcall(function()
+              for frame in iter do dumpOne(frame) end
+            end)
+            if not oki then sayLn("  EnumerateFrames 迭代失败: " .. tostring(erri)) end
+          else
+            sayLn("  EnumerateFrames 调用失败: " .. tostring(iter))
+          end
+        else
+          sayLn("  ScrollBox 无 ForEachFrame / EnumerateFrames 方法")
+        end
+        sayLn("  共 " .. n .. " 个 element")
+      end
+      sayLn("=== 结束 ===")
+      return
+    end
+
+    if cmd == "off" or cmd == "on" then
+      C.chat.text.capi = cmd == "on" and "1" or "0"
+      say("ClassicAPI 接入已" .. (cmd == "on" and "打开" or "关闭")
+        .. "（只影响之后进入聊天框的消息，配置随角色保存）")
+      return
+    end
+
+    -- 持久名字缓存：DLL 侧默认**关闭**（opt-in）。开了才会把见过的名字写进
+    -- `WTF\ClassicAPI\NameCache-<realm>@<realmList>.txt`，跨登录仍然能着色；
+    -- 不开就只在本会话内有效（说过话的人照样能查，只是重登后要重新累积）。
+    -- 开关状态由 DLL 自己存进 `WTF\Account\<账号>\ClassicAPI.txt`，pfUI 不另存一份。
+    if string.sub(cmd, 1, 7) == "persist" then
+      local want = strtrim(string.sub(cmd, 8))
+      if want ~= "on" and want ~= "off" then
+        say("用法: /pfcapi persist on|off —— 跨登录保留名字缓存（默认关）")
+        return
+      end
+      if not capi.cache or type(capi.cache.SetEnabled) ~= "function" then
+        say("C_PlayerCache.SetEnabled 不存在 —— ClassicAPI.dll 版本旧，或根本没加载")
+        return
+      end
+      local ok, err = pcall(capi.cache.SetEnabled, want == "on")
+      if not ok then
+        say("SetEnabled 报错 -> " .. tostring(err))
+        return
+      end
+      local state = "?"
+      if type(capi.cache.IsEnabled) == "function" then
+        local ok2, val = pcall(capi.cache.IsEnabled)
+        if ok2 then state = tostring(val) end
+      end
+      say("持久名字缓存已请求设为 " .. want .. "，IsEnabled() 现返回 " .. state
+        .. (want == "on" and "（名字写入 WTF\\ClassicAPI\\，重登仍有效）" or "（只在本会话内有效）"))
+      return
+    end
+
+    say("接入状态: enabled=" .. tostring(C.chat.text.capi ~= "0")
+      .. "  C_PlayerCache=" .. type(capi.cache)
+      .. "  GetPlayerInfoByGUID=" .. type(capi.byGUID)
+      .. "  GetCurrentChatGUID=" .. type(capi.guid)
+      .. "  C_FriendList=" .. type(capi.who))
+
+    if capi.who then
+      say("C_FriendList.SendWhoQueryByName=" .. type(capi.who.SendWhoQueryByName)
+        .. "  IsWhoQueryPending=" .. type(capi.who.IsWhoQueryPending))
+    end
+
+    if capi.cache then
+      if capi.cache.IsEnabled then
+        local ok, persist = pcall(capi.cache.IsEnabled)
+        if ok then
+          say("持久名字缓存 C_PlayerCache.IsEnabled() = " .. tostring(persist))
+        else
+          say("持久名字缓存: IsEnabled() 报错 -> " .. tostring(persist))
+        end
+      else
+        say("持久名字缓存: 无 IsEnabled()（旧版 DLL）")
+      end
+    end
+
+    -- C_UnitAuras 诊断：用于验证 buff 白名单图标匹配的可行性。核心是核对两条
+    -- 「图标路径」是否逐字节一致 —— 原生 GetPlayerBuffTexture(bid) 与 C_UnitAuras 的
+    -- AuraData.icon。路径格式/大小写/斜杠方向任一不同，图标匹配就会落空。
+    -- 同时打印 spellId / 层数 / 剩余时间，确认 C_UnitAuras 拿到的字段是否齐全。
+    local hasAuras = (type(_G.C_UnitAuras) == "table" and type(_G.C_UnitAuras.GetAuraDataByIndex) == "function")
+      or (type(_G.ClassicAPI) == "table" and type(_G.ClassicAPI.C_UnitAuras) == "table")
+    say("C_UnitAuras: " .. (hasAuras and "可用" or "缺失（ClassicAPI 旧版/未加载）"))
+
+    if hasAuras then
+      local U = _G.C_UnitAuras or _G.ClassicAPI.C_UnitAuras
+      local function nativeIcon(bid)
+        local ok, v = pcall(GetPlayerBuffTexture, bid)
+        if not ok or not v then return nil end
+        return v
+      end
+      -- 玩家 buff 原生 index 从 1 开始（1.12 GetPlayerBuff(-1+i)），取前几个有图标的做对照
+      local shown = 0
+      for bid = 1, 8 do
+        local ni = nativeIcon(bid)
+        if ni then
+          local d = U.GetAuraDataByIndex("player", bid, "HELPFUL")
+          local native = string.gsub(tostring(ni), "\n", " ")
+          if d then
+            local aura = string.gsub(tostring(d.icon), "\n", " ")
+            local match = (d.icon == ni) and "一致" or "不一致"
+            say("  buff#" .. bid .. " spellId=" .. tostring(d.spellId)
+              .. " 层=" .. tostring(d.applications)
+              .. " 剩余=" .. (d.expirationTime and string.format("%.1f", d.expirationTime - GetTime()) or "?")
+              .. " 图标[" .. match .. "]")
+            if match ~= "一致" then
+              say("    原生=" .. native)
+              say("    C_UnitAuras=" .. aura)
+            end
+          else
+            say("  buff#" .. bid .. " 原生图标存在但 GetAuraDataByIndex(#" .. bid .. ") = nil")
+          end
+          shown = shown + 1
+          if shown >= 5 then break end
+        end
+      end
+    end
+
+    -- 新接入能力探测：C_ClassColor（职业色）、C_UnitAuras 按 spellId 直查、
+    -- 以及 frame:RegisterUnitEvent（按单位事件，现代客户端才有的 frame 方法）。
+    -- 只打印 type，确认这个 DLL 版本到底暴露了哪些，供后续逻辑按存在性降级。
+    local cc = _G.C_ClassColor or (_G.ClassicAPI and _G.ClassicAPI.C_ClassColor)
+    say("C_ClassColor.GetClassColor: " .. ((type(cc) == "table" and type(cc.GetClassColor) == "function")
+      and "可用" or "缺失"))
+    local U2 = _G.C_UnitAuras or (_G.ClassicAPI and _G.ClassicAPI.C_UnitAuras)
+    if type(U2) == "table" then
+      say("C_UnitAuras.GetUnitAuraBySpellID: " .. type(U2.GetUnitAuraBySpellID)
+        .. "  GetUnitAuras: " .. type(U2.GetUnitAuras)
+        .. "  GetAuraDataBySlot: " .. type(U2.GetAuraDataBySlot))
+      -- 较新版本(v1.23+)的槽位枚举 / 按槽位读取 / 类型取色 API —— P1/P2 深度适配依赖。
+      say("  GetAuraSlots: " .. type(U2.GetAuraSlots)
+        .. "  UnitAuraBySlot: " .. type(U2.UnitAuraBySlot)
+        .. "  GetAuraDispelTypeColor: " .. type(U2.GetAuraDispelTypeColor))
+      -- ⛔ 能力探测一律实测，不凭空推断返回结构。这里直接调一次拿真实返回，
+      --    供 P1(槽位枚举)/P2(类型取色)封装按真实结构写，避免猜错字段名。
+      -- ⛔ 已定论（作者 API 文档 + 实测双重确认）：GetAuraSlots 返回
+      --    `continuationToken, slot1, slot2, ...` —— r1 是续传令牌(到末尾为 nil)，
+      --    r2 起才是 opaque 槽位号（实测 r2=2 = 第一个槽位号，不是「数量」）。
+      --    正确用法是 fill 形式：第 5 参数传表，DLL 写 slots[1..n] 并返回 (token, n)。
+      if type(U2.GetAuraSlots) == "function" then
+        local function fmt(v)
+          local t = type(v)
+          if t == "table" then
+            local n = table.getn(v)
+            local head = {}
+            for i = 1, math.min(n, 6) do head[i] = tostring(v[i]) end
+            return "table(" .. n .. "项)[" .. table.concat(head, ",") .. "]"
+          end
+          return t .. "=" .. tostring(v)
+        end
+        local ok, a, b, c, d, e, f, g, h = pcall(U2.GetAuraSlots, "player", "HELPFUL")
+        say("  [槽位全] GetAuraSlots(player,HELPFUL) ok=" .. tostring(ok))
+        say("    r1(续传token)=" .. fmt(a) .. " r2(槽位1)=" .. fmt(b)
+          .. " r3(槽位2)=" .. fmt(c) .. " r4(槽位3)=" .. fmt(d))
+        say("    r5=" .. fmt(e) .. " r6=" .. fmt(f) .. " r7=" .. fmt(g) .. " r8=" .. fmt(h))
+        -- fill 形式：拿回槽位号列表 + 数量，再按槽读 GetAuraDataBySlot 验证 spellId。
+        local sfill = {}
+        local okf, tf, nf = pcall(U2.GetAuraSlots, "player", "HELPFUL", nil, nil, sfill)
+        if okf and type(nf) == "number" then
+          local parts = {}
+          for i = 1, nf do parts[i] = tostring(sfill[i]) end
+          say("  [fill] GetAuraSlots 槽位号=[" .. table.concat(parts, ",") .. "] 数量=" .. nf)
+        end
+        -- 反查：GetAuraDataByIndex(player,1,HELPFUL) 能拿到 spellId=22888，那它的 slot 是几？
+        -- 遍历 slot 1..40 用 UnitAuraBySlot 找第一个非空，看 spellId 对不对。
+        local foundSlot = nil
+        for s = 1, 40 do
+          local o2, n1 = pcall(U2.UnitAuraBySlot, "player", s)
+          if o2 and n1 then
+            foundSlot = s
+            say("  [反查] UnitAuraBySlot(player," .. s .. ") 首个非空 name=" .. tostring(n1)
+              .. " a2=" .. tostring(select(2, U2.UnitAuraBySlot("player", s))))
+            break
+          end
+        end
+        if not foundSlot then say("  [反查] UnitAuraBySlot slot1..40 全部为空") end
+      end
+      if type(U2.UnitAuraBySlot) == "function" then
+        -- 已知 GetAuraDataByIndex(player,1,HELPFUL) 有数据，看它的字段里有没有 slot/auraInstanceID
+        local d0 = U2.GetAuraDataByIndex and U2.GetAuraDataByIndex("player", 1, "HELPFUL")
+        if d0 then
+          say("  [字段] GetAuraDataByIndex(player,1,HELPFUL).spellId=" .. tostring(d0.spellId)
+            .. " slot=" .. tostring(d0.slot) .. " auraInstanceID=" .. tostring(d0.auraInstanceID)
+            .. " index=" .. tostring(d0.index) .. " name=" .. tostring(d0.name))
+        end
+        -- 完整打印 UnitAuraBySlot 的 15 个位置值，精确定位 spellId 在第几位。
+        -- ⛔ 权威顺序（作者 API 文档）：name, icon, count, dispelType, duration,
+        --    expirationTime, source, isStealable, nameplateShowPersonal, spellId(第10位),
+        --    canApplyAura, isBossDebuff, castByPlayer, nameplateShowAll, timeMod。
+        --    上一轮打印 #1 显示成图标，是诊断代码多写了一个占位符吞掉了 name —— 已修正。
+        local probeSlot = nil
+        for s = 1, 40 do
+          local o0, n0 = pcall(U2.UnitAuraBySlot, "player", s)
+          if o0 and n0 then probeSlot = s break end
+        end
+        if probeSlot then
+          local v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14, v15 =
+            U2.UnitAuraBySlot("player", probeSlot)
+          say("  [15值] UnitAuraBySlot(player," .. probeSlot .. ")")
+          for idx, v in ipairs({v1,v2,v3,v4,v5,v6,v7,v8,v9,v10,v11,v12,v13,v14,v15}) do
+            say("    #" .. idx .. "=" .. tostring(v))
+          end
+        end
+      end
+      if type(U2.GetAuraDispelTypeColor) == "function" then
+        local ok3, c = pcall(U2.GetAuraDispelTypeColor, "Magic")
+        if ok3 and type(c) == "table" then
+          -- 有 GetRGB 方法就调它看返回
+          local rgb = ""
+          if type(c.GetRGB) == "function" then
+            local o4, rr, gg, bb = pcall(c.GetRGB, c)
+            rgb = " GetRGB()=" .. tostring(rr) .. "," .. tostring(gg) .. "," .. tostring(bb)
+          end
+          say("  [取色] Magic r=" .. tostring(c.r) .. " g=" .. tostring(c.g)
+            .. " b=" .. tostring(c.b) .. " a=" .. tostring(c.a) .. rgb)
+        end
+      end
+    end
+    local probe = _G.CreateFrame and _G.CreateFrame("Frame")
+    if probe and type(probe.RegisterUnitEvent) == "function" then
+      say("frame:RegisterUnitEvent: 可用（按单位注册 UNIT_* 事件）")
+    elseif type(_G.FrameUtil) == "table" and type(_G.FrameUtil.RegisterFrameForUnitEvents) == "function" then
+      say("FrameUtil.RegisterFrameForUnitEvents: 可用")
+    else
+      say("frame:RegisterUnitEvent: 缺失")
+    end
+
+    -- ⛔ 别把 `GetTime() - 0` 当成「距上次查询」打印：本客户端 GetTime 的零点不是本次加载，
+    --    没见过查询时那一串数字只会误导（曾打出 11011.9s 这种「会话才 3 分钟」的假象）。
+    --    未查询过就直说「本次加载尚未查询」，另给一个 attempts 计数才看得出到底跑没跑。
+    say("自动 /who: 开关=" .. tostring(C.chat.text.whosearchunknown or "1")
+      .. "  pending=" .. (who_query.pending and "查询中" or "空闲")
+      .. "  本次加载尝试=" .. tostring(who_query.tries or 0) .. "次"
+      .. (who_query.lastWhoQuery > 0
+          and ("  距上次=" .. string.format("%.1f", GetTime() - who_query.lastWhoQuery) .. "s")
+          or "  尚未查询")
+      .. "  上次失败=" .. tostring(who_query.lastWhoFailed))
+
+    -- 自动 /who 的**上游**开关：这三项全是关的、或职业+等级本来就都查得到时，
+    -- 「自动 /who」永远不触发 —— 这不是故障，先看这一行再判断。
+    say("聊天显示开关: 职业色=" .. tostring(C.chat.text.classcolor)
+      .. "  等级=" .. tostring(C.chat.text.playerlevel)
+      .. "  种族=" .. tostring(C.chat.text.playerrace)
+      .. "  未知染色=" .. tostring(C.chat.text.tintunknown))
+
+    if msg == "" then
+      say("用法: /pfcapi <玩家名> | on|off 接入开关 | persist on|off 持久名字缓存")
+      return
+    end
+
+    say("GetPlayerInfoByName(\"" .. msg .. "\")")
+    if not capi.cache then
+      say("  C_PlayerCache 不存在 —— ClassicAPI.dll 没加载？")
+    else
+      local lc, ec, lr, er, sex, cname, realm, guid = capi.cache.GetPlayerInfoByName(msg)
+      if not ec then
+        say("  nil —— 这个名字不在缓存里（没组队、不在附近、本次会话没说过话）")
+      else
+        local hex = "无"
+        if _G.RAID_CLASS_COLORS[ec] then hex = string.sub(rgbhex(RAID_CLASS_COLORS[ec]), 3) end
+        say("  class=" .. tostring(lc) .. " / " .. tostring(ec) .. "  颜色=" .. hex)
+        say("  race=" .. tostring(lr) .. " / " .. tostring(er) .. "  sex=" .. tostring(sex))
+        say("  name=" .. tostring(cname) .. "  realm=" .. tostring(realm) .. "  guid=" .. tostring(guid))
+        if guid and capi.byGUID then
+          local _, gec, _, ger = capi.byGUID(guid)
+          say("  GetPlayerInfoByGUID → " .. tostring(gec) .. " / " .. tostring(ger))
+        end
+      end
+    end
+
+    say("pfUI 侧: GetUnitData class=" .. tostring(GetUnitData(msg))
+      .. "  GetPlayerLevel=" .. tostring(GetPlayerLevel(msg)))
+  end
+
+  -- /pfprof — ClassicAPI 每插件 CPU 耗时诊断（定位"持续卡"的元凶插件）。
+  -- 依赖 ClassicAPI 的 scriptProfile：默认关，开了之后各 CPU 函数才返回非 0。
+  -- 用法：先 /console scriptProfile 1 + /reload，再跑 /pfprof 看每个插件吃多少 CPU。
+  _G["SLASH_PFPROF1"] = "/pfprof"
+  SlashCmdList["PFPROF"] = function()
+    local function say(str)
+      DEFAULT_CHAT_FRAME:AddMessage("|cff33ffccpfUI|r: " .. tostring(str))
+    end
+
+    local upd = _G.UpdateAddOnCPUUsage
+    local get = _G.GetAddOnCPUUsage
+    if type(upd) ~= "function" or type(get) ~= "function" then
+      say("UpdateAddOnCPUUsage / GetAddOnCPUUsage 不存在 —— ClassicAPI 未加载或版本旧")
+      return
+    end
+    if type(_G.GetAddOnMemoryUsage) ~= "function" then
+      say("GetAddOnMemoryUsage 不存在 —— ClassicAPI 未加载或版本旧")
+    end
+
+    -- 采样窗口：连调两次 Update，中间隔一段真实游戏时间才能量到"这段时间"的耗时。
+    -- 这里做两段：先 Update 一次清基准，让用户等几秒，再跑一次 /pfprof 看增量。
+    local ok, err = pcall(upd)
+    if not ok then
+      say("UpdateAddOnCPUUsage 报错 -> " .. tostring(err))
+      return
+    end
+
+    -- 遍历所有加载的插件名，打印各自累计 CPU 耗时（ms）+ 内存（KB）。
+    -- 注意：GetAddOnCPUUsage 返回的是「上次 Update 以来」的累计值，不是每帧值。
+    local rows = {}
+    for i = 1, GetNumAddOns() do
+      local name = GetAddOnInfo(i)
+      if name and name ~= "" then
+        local cpu = 0
+        local mem = 0
+        local ok2, v = pcall(get, name)
+        if ok2 and type(v) == "number" then cpu = v end
+        local ok3, m = pcall(_G.GetAddOnMemoryUsage, name)
+        if ok3 and type(m) == "number" then mem = m end
+        table.insert(rows, { name = name, cpu = cpu, mem = mem })
+      end
+    end
+    table.sort(rows, function(a, b) return a.cpu > b.cpu end)
+
+    say("=== 各插件 CPU 累计耗时（上次 Update 以来，ms）===")
+    say("（先跑一次 /pfprof 清基准 → 等几秒 → 再跑一次，看第二次的增量）")
+    for i = 1, math.min(table.getn(rows), 15) do
+      local r = rows[i]
+      say(string.format("%2d. %-28s CPU=%8.2f ms  内存=%7.1f KB",
+        i, r.name, r.cpu, r.mem))
+    end
   end
 
   -- 频道名称映射表
@@ -1109,6 +1950,17 @@ pfUI:RegisterModule("chat", "vanilla:tbc", function ()
       return frame:HookAddMessage(text, a1, a2, a3, a4, a5)
     end
 
+    -- ClassicAPI：本条消息发送者的 GUID 与其职业/种族。
+    -- 1.12 原生 CHAT_MSG_* 只有 arg1..arg10，ClassicAPI 补上 arg11=lineID / arg12=guid，
+    -- 并在事件派发期间用 GetCurrentChatGUID() 暴露同一个 GUID（事件外返回 nil）。
+    -- 注意「链接里的人」未必是发送者（「甲说：把乙组上」里有两个人），所以它只当兜底：
+    -- 名字查得到就用名字的结果，查不到才认为这个链接就是发送者。
+    local capiSenderClass, capiSenderRace
+    if capi.guid and C.chat.text.capi ~= "0" then
+      local capiGUID = capi.guid()
+      if capiGUID and capiGUID ~= "" then capiSenderClass, capiSenderRace = capi.infoByGUID(capiGUID) end
+    end
+
     -- Remove prat CLINKs
     text = gsub(text, "{CLINK:(%x+):([%d-]-:[%d-]-:[%d-]-:[%d-]-:[%d-]-:[%d-]-:[%d-]-:[%d-]-):([^}]-)}", "|c%1|Hitem:%2|h[%3]|h|r") -- tbc
     text = gsub(text, "{CLINK:(%x+):([%d-]-:[%d-]-:[%d-]-:[%d-]-):([^}]-)}", "|c%1|Hitem:%2|h[%3]|h|r") -- vanilla
@@ -1131,7 +1983,19 @@ pfUI:RegisterModule("chat", "vanilla:tbc", function ()
         local color = unknowncolorhex
         local match = false
         local class = GetUnitData(real)
-        
+
+        -- ClassicAPI：pfUI 自己的缓存只覆盖队伍/公会/好友/目标扫描，
+        -- ClassicAPI 的名字缓存还包含「本次会话里说过话的所有人」，职业常常现成就有。
+        -- 查询顺序：完整名（Name-Realm）→ 短名 → 本条消息发送者的 GUID。
+        -- 只在 pfUI 缓存拿不到时才采用，已有数据不被覆盖。
+        if not class or class == UNKNOWN then
+          local capiClass
+          if string.find(name, "-", 1, true) then capiClass = capi.infoByName(name) end
+          if not capiClass then capiClass = capi.infoByName(real) end
+          if not capiClass then capiClass = capiSenderClass end
+          if capiClass then class = capiClass end
+        end
+
         -- 获取玩家等级
         local levelText = ""
         local playerLevel = GetPlayerLevel(real)
@@ -1163,7 +2027,8 @@ pfUI:RegisterModule("chat", "vanilla:tbc", function ()
         end
 
         if class then
-          if class ~= UNKNOWN then
+          -- RAID_CLASS_COLORS 里没有的职业令牌不着色（rgbhex 会返回空串，硬套上去等于把名字抹掉）
+          if class ~= UNKNOWN and _G.RAID_CLASS_COLORS and _G.RAID_CLASS_COLORS[class] then
             color = rgbhex(RAID_CLASS_COLORS[class])
             match = true
           end
@@ -1176,7 +2041,7 @@ pfUI:RegisterModule("chat", "vanilla:tbc", function ()
         end
 
         if C.chat.text.tintunknown == "1" or match then
-          text = string.gsub(text, "|Hplayer:"..name.."|h%["..real.."%]|h(.-:-)",
+          text = string.gsub(text, "|Hplayer:"..capi.esc(name).."|h%["..capi.esc(real).."%]|h(.-:-)",
             left..color.."|Hplayer:"..name.."|h" .. color .. real .. "|h|r"..right.."%1")
         end
       end
@@ -1187,6 +2052,17 @@ pfUI:RegisterModule("chat", "vanilla:tbc", function ()
       for name in gfind(text, "|Hplayer:(.-)|h") do
         local real, _ = strsplit(":", name)
         local class, level, elite, isPlayer, guild, race = GetUnitData(real, true)
+
+        -- ClassicAPI：种族不依赖任何扫描/查询，名字缓存里现成就有（本地化名，
+        -- 与 UnitRace 的第一个返回值同源，下面那套中文缩写的映射照旧生效）。
+        -- 只在开了「显示种族」时才查，纯等级模式不多花这一次 C 调用。
+        if (C.chat.text.playerrace or "0") == "1" and (not race or race == "") then
+          local capiClass, capiRace
+          if string.find(name, "-", 1, true) then capiClass, capiRace = capi.infoByName(name) end
+          if not capiRace then capiClass, capiRace = capi.infoByName(real) end
+          if not capiRace then capiRace = capiSenderRace end
+          if capiRace and capiRace ~= "" then race = capiRace end
+        end
         -- 优先使用实时/缓存等级（队伍/公会/好友），避免 GetUnitData 缓存了无效的 -1/0 而显示 ??
         local liveLevel = GetPlayerLevel(real)
         if liveLevel and liveLevel > 0 then
@@ -1223,7 +2099,7 @@ pfUI:RegisterModule("chat", "vanilla:tbc", function ()
           end
 
         if prefix ~= "" then
-          text = string.gsub(text, "(|Hplayer:" .. name .. "|h)(.-)(|h|r)" .. right,
+          text = string.gsub(text, "(|Hplayer:" .. capi.esc(name) .. "|h)(.-)(|h|r)" .. capi.esc(right),
             "%1" .. prefix .. " %2%3" .. right)
         end
       end

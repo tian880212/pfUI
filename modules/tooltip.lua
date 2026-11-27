@@ -86,8 +86,14 @@ pfUI:RegisterModule("tooltip", "vanilla", function ()
       --   （self 会吃掉 elapsed，self:GetFacing() 变成对数字取索引、每帧报错）。
       --   按注意事项第 10 条：直接引用闭包里已创建的 frame 对象 modelFrame，不用 self。
       modelFrame:SetScript("OnUpdate", function(elapsed)
-        elapsed = elapsed or 0.016
-        modelLastUpdate = modelLastUpdate + elapsed
+        -- ⛔ 1.12 引擎脚本处理器收不到形参：self 在 this、间隔在 arg1。
+        --   且 ClassicAPI.dll 会把首个形参塞成 table（truthy），故不能用 `elapsed or 0.016`
+        --   （table 恒为真，会直接拿去算导致 arithmetic on table）。
+        --   正确写法：type 判断 + arg1 兜底 + 差分兜底（见 libticker.lua）。
+        local dt = elapsed
+        if type(dt) ~= "number" then dt = arg1 end
+        if type(dt) ~= "number" then dt = 0.016 end
+        modelLastUpdate = modelLastUpdate + dt
         if modelLastUpdate >= 0.016 then
           if modelRotationEnabled and modelRotationSpeed ~= 0 then
             local facing = modelFrame:GetFacing()
@@ -660,8 +666,11 @@ pfUI:RegisterModule("tooltip", "vanilla", function ()
   -- ⛔ 1.12 OnUpdate 只有一个参数 elapsed，不能写 function(self, elapsed)
   --  （self=elapsed、elapsed=nil）。原链调用改为只透传 elapsed（与引擎行为一致）。
   GameTooltip:SetScript("OnUpdate", function(elapsed)
+    -- ⛔ 1.12 收不到形参，且 ClassicAPI.dll 会把 elapsed 塞成 table ⇒ type 判断兜底
+    local dt = elapsed
+    if type(dt) ~= "number" then dt = arg1 end
     if originalOnUpdate then
-      originalOnUpdate(elapsed)
+      originalOnUpdate(dt)
     end
     OnTooltipUpdate()
 

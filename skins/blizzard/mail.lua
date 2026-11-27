@@ -161,7 +161,12 @@ pfUI:RegisterSkin("Mailbox", "vanilla:tbc", function ()
     turtleMailSkinner:RegisterEvent("MAIL_SHOW")
     turtleMailSkinner:SetScript("OnEvent", function()
       -- 延迟一点确保按钮已创建
-      C_Timer.After(0.1, SkinTurtleMailButtons)
+      -- ⛔ 无 ClassicAPI 时 C_Timer 为 nil，裸调会报错。降级：直接同步美化。
+      if _G.C_Timer and _G.C_Timer.After then
+        _G.C_Timer.After(0.1, SkinTurtleMailButtons)
+      else
+        SkinTurtleMailButtons()
+      end
     end)
     
     -- 也尝试通过 HookAddonOrVariable 来处理 TurtleMail 插件

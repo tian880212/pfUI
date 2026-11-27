@@ -605,7 +605,46 @@ pfUI:RegisterModule("buff", "vanilla:tbc", function ()
       if sid then return tonumber(sid) end
     end
     if buff.fallbackSpellId then return tonumber(buff.fallbackSpellId) end
+    -- C_UnitAuras 回退：1.12 原生 UnitBuff 与 TBC 的 compat 裁剪都拿不到 spellId，
+    -- 无 SuperWoW/Nampower 时 spellID 唯一来源就是 ClassicAPI 的 C_UnitAuras。
+    -- 它的 index 与原生槽位不对齐（自己施放的优先 + 跳过空槽），不能按 buff.id 直查，
+    -- 只能按图标路径匹配（两者都来自 SpellIcon.dbc，路径一致）。
+    local icon = buff.texture and buff.texture.GetTexture and buff.texture:GetTexture()
+    if not icon then icon = buff.bid and GetPlayerBuffTexture(buff.bid) or nil end
+    if icon and icon ~= "" and pfUI.buff.auraSpellIds then
+      local sid = pfUI.buff.auraSpellIds[icon]
+      if sid then return sid end
+    end
     return nil
+  end
+
+  -- 用 C_UnitAuras 重建「图标路径 → spellId」映射，供 GetBuffId 的第三层回退查表。
+  -- 在 PLAYER_AURAS_CHANGED 的刷新循环前调用一次，GetBuffId 内只做 O(1) 查表。
+  -- 无 C_UnitAuras 时清空映射（退回只有 GetPlayerBuffSpellId 的老路径）。
+  local AuraFilterBoth = { "HELPFUL", "HARMFUL" } -- 常量，避免每轮 new table
+  local SlotBuf = {} -- 复用：GetAuraSlots 的 fill 目标，避免每轮 new table
+  function pfUI.buff:RebuildAuraSpellIdMap()
+    if not pfUI.api.GetAuraSlots or not pfUI.api.GetAuraDataBySlot then
+      pfUI.buff.auraSpellIds = nil
+      return
+    end
+    local map = {}
+    -- ⛔ 迁移到「槽位枚举 + 按槽读」：GetAuraDataByIndex 按 index 遍历会漏光环
+    --    （实测 #2 曾返回 nil，因为它的 index 与真实槽位不同步、且每次调用都从头 walk）。
+    --    GetAuraSlots 一次拿全槽位号 + GetAuraDataBySlot 按槽读，walk 一次、不漏。
+    for fi = 1, 2 do
+      local filter = AuraFilterBoth[fi]
+      local n = pfUI.api.GetAuraSlots("player", filter, nil, SlotBuf)
+      if n and n > 0 then
+        for i = 1, n do
+          local d = pfUI.api.GetAuraDataBySlot("player", SlotBuf[i])
+          if d and d.icon and d.icon ~= "" and d.spellId then
+            map[d.icon] = d.spellId
+          end
+        end
+      end
+    end
+    pfUI.buff.auraSpellIds = map
   end
 
   -- 名单只有一组：C.buffs.filter / whitelist / blacklist，Buff 图标与 Debuff 图标共用。
@@ -649,11 +688,14 @@ pfUI:RegisterModule("buff", "vanilla:tbc", function ()
       return mode == "blacklist"
     end
     -- 没有 SuperWoW/Nampower 就没有 GetPlayerBuffID：所有 buff 都拿不到 spellID，
-    -- 白名单会把整排图标藏光（黑名单则全放行）⇒ 这种环境直接放弃过滤，只提示一次
-    if mode == "whitelist" and not (pfUI.api and pfUI.api.GetPlayerBuffSpellId) then
+    -- 白名单会把整排图标藏光（黑名单则全放行）⇒ 这种环境直接放弃过滤，只提示一次。
+    -- 例外：ClassicAPI 的 C_UnitAuras 也能提供 spellID（走 GetBuffId 的第三层图标匹配回退），
+    -- 所以只要「GetPlayerBuffSpellId 或 C_UnitAuras」二者有其一，就继续过滤。
+    local hasSpellId = (pfUI.api and pfUI.api.GetPlayerBuffSpellId) or (pfUI.api and pfUI.api.GetAuraDataByIndex)
+    if mode == "whitelist" and not hasSpellId then
       if not pfUI.buff.noSpellIdWarned then
         pfUI.buff.noSpellIdWarned = true
-        DEFAULT_CHAT_FRAME:AddMessage("|cff33ffccpfUI|r: 当前客户端拿不到 Buff 的 spellID（缺 SuperWoW/Nampower 的 GetPlayerBuffID），白名单无法过滤，已临时放行全部 Buff")
+        DEFAULT_CHAT_FRAME:AddMessage("|cff33ffccpfUI|r: 当前客户端拿不到 Buff 的 spellID（缺 SuperWoW/Nampower/ClassicAPI），白名单无法过滤，已临时放行全部 Buff")
       end
       return true
     end
@@ -2060,6 +2102,9 @@ pfUI:RegisterModule("buff", "vanilla:tbc", function ()
     -- 每轮刷新前清空分离槽记录（槽位按名单序号固定，保证显示顺序稳定）
     if pfUI.buff.sepbuffs then pfUI.buff.sepbuffs.slots = {} end
     if pfUI.buff.sepdebuffs then pfUI.buff.sepdebuffs.slots = {} end
+
+    -- 重建「图标→spellId」映射（C_UnitAuras 回退用）；无 DLL 时这里清空，成本可忽略
+    pfUI.buff:RebuildAuraSpellIdMap()
 
     for i=1,32 do
       RefreshBuffButton(pfUI.buff.buffs.buttons[i])

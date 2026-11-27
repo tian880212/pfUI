@@ -1318,7 +1318,7 @@ function pfUI.uf:UpdateConfig()
       f.buffs[i].stacks:SetShadowOffset(0.8, -0.8)
       f.buffs[i].stacks:SetTextColor(1,1,.5)
 
-      f.buffs[i]:SetFrameLevel(12)
+      f.buffs[i]:SetFrameLevel(24)
       f.buffs[i]:RegisterForClicks("LeftButtonUp", "RightButtonUp")
       f.buffs[i]:ClearAllPoints()
 
@@ -1374,7 +1374,7 @@ function pfUI.uf:UpdateConfig()
       f.buffs[i].cd:ClearAllPoints()
       f.buffs[i].cd:SetScale(cdScale)
       f.buffs[i].cd:SetAllPoints(f.buffs[i])
-      f.buffs[i].cd:SetFrameLevel(14)
+      f.buffs[i].cd:SetFrameLevel(26)
       f.buffs[i].cd.pfCooldownType = "ALL"
       f.buffs[i].cd.pfCooldownStyleText = cooldown_text
       f.buffs[i].cd.pfCooldownStyleAnimation = cooldown_anim
@@ -1432,7 +1432,7 @@ function pfUI.uf:UpdateConfig()
       f.debuffs[i].stacks:SetShadowOffset(0.8, -0.8)
       f.debuffs[i].stacks:SetTextColor(1,1,.5)
 
-      f.debuffs[i]:SetFrameLevel(12)
+      f.debuffs[i]:SetFrameLevel(24)
       f.debuffs[i]:RegisterForClicks("LeftButtonUp", "RightButtonUp")
       f.debuffs[i]:ClearAllPoints()
       f.debuffs[i]:SetWidth(f.config.debuffsize)
@@ -1526,7 +1526,7 @@ local perrow = f.config.debuffperrow
       f.debuffs[i].cd:ClearAllPoints()
       f.debuffs[i].cd:SetScale(cdScale)
       f.debuffs[i].cd:SetAllPoints(f.debuffs[i])
-      f.debuffs[i].cd:SetFrameLevel(14)
+      f.debuffs[i].cd:SetFrameLevel(26)
       f.debuffs[i].cd.pfCooldownType = "ALL"
       f.debuffs[i].cd.pfCooldownStyleText = cooldown_text
       f.debuffs[i].cd.pfCooldownStyleAnimation = cooldown_anim
@@ -3071,6 +3071,12 @@ function pfUI.uf:RefreshUnit(unit, component)
         local r,g,b = DebuffTypeColor.none.r,DebuffTypeColor.none.g,DebuffTypeColor.none.b
         if debuff_data.dtype and DebuffTypeColor[debuff_data.dtype] then
           r,g,b = DebuffTypeColor[debuff_data.dtype].r,DebuffTypeColor[debuff_data.dtype].g,DebuffTypeColor[debuff_data.dtype].b
+        end
+        -- ClassicAPI 取色兜底：dtype 为标准名时优先用 C_UnitAuras.GetAuraDispelTypeColor
+        -- （与客户端其余部分同一条色）；dtype 缺失/未知时它也能兜底给色，避免边框变灰白。
+        if debuff_data.dtype and pfUI.api and pfUI.api.GetAuraDispelTypeColor then
+          local cr, cg, cb = pfUI.api.GetAuraDispelTypeColor(debuff_data.dtype)
+          if cr then r, g, b = cr, cg, cb end
         end
         unit.debuffs[i].backdrop:SetBackdropBorderColor(r,g,b,1)
 

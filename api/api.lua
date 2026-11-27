@@ -37,6 +37,57 @@ function pfUI.api.HasNampower()
   return GetNampowerVersion and true or false
 end
 
+-- [ HasClassicAPI ]
+-- Returns true if the ClassicAPI DLL is active.
+-- ClassicAPI backports modern (3.3.5+ / Classic Era) APIs, events and Lua 5.1
+-- compatibility into the 1.12 client. Its C_PlayerCache namespace is what pfUI's
+-- chat module uses to resolve player name -> class/race without /who spam.
+-- Detected by the presence of the C_PlayerCache namespace (either exported as a
+-- bare global, or nested under the ClassicAPI table in older builds).
+function pfUI.api.HasClassicAPI()
+  if type(_G.C_PlayerCache) == "table" then return true end
+  if type(_G.ClassicAPI) == "table" and type(_G.ClassicAPI.C_PlayerCache) == "table" then return true end
+  return false
+end
+
+-- [ HasClassicAuras ]
+-- Returns true if ClassicAPI's C_UnitAuras namespace is available.
+-- This is the piece pfUI's buff module uses to read aura spellId on vanilla:
+-- the 1.12 native UnitBuff/UnitDebuff only return texture+count (no spellId),
+-- so aura whitelist/blacklist filtering has no spellId to match against without
+-- a DLL. C_UnitAuras.GetAuraDataByIndex fills exactly that gap.
+function pfUI.api.HasClassicAuras()
+  if type(_G.C_UnitAuras) == "table" then return true end
+  if type(_G.ClassicAPI) == "table" and type(_G.ClassicAPI.C_UnitAuras) == "table" then return true end
+  return false
+end
+
+-- [ HasClassicClassColor ]
+-- Returns true if ClassicAPI's C_ClassColor.GetClassColor is available.
+-- This gives pfUI a single source of truth for class colors (the same color the
+-- whole interface uses), instead of the local per-class enum pfUI otherwise
+-- falls back to. className is the UPPERCASE English class file token from
+-- UnitClass (e.g. "WARRIOR"), NOT the localized name.
+function pfUI.api.HasClassicClassColor()
+  if type(_G.C_ClassColor) == "table" and type(_G.C_ClassColor.GetClassColor) == "function" then return true end
+  if type(_G.ClassicAPI) == "table" and type(_G.ClassicAPI.C_ClassColor) == "table"
+    and type(_G.ClassicAPI.C_ClassColor.GetClassColor) == "function" then return true end
+  return false
+end
+
+-- [ HasClassicUnitEvents ]
+-- Returns true if ClassicAPI's per-unit event registration is available
+-- (frame:RegisterUnitEvent / frame:RegisterGUIDEvent, backported from the modern
+-- client). Lets a handler subscribe to UNIT_* events for one unit only, instead
+-- of receiving every unit's events and filtering in OnEvent.
+function pfUI.api.HasClassicUnitEvents()
+  local f = _G.CreateFrame and _G.CreateFrame("Frame")
+  if not f then return false end
+  if type(f.RegisterUnitEvent) == "function" then return true end
+  if type(_G.FrameUtil) == "table" and type(_G.FrameUtil.RegisterFrameForUnitEvents) == "function" then return true end
+  return false
+end
+
 -- [ GetUnitGUID ]
 -- Unified GUID lookup with a three-level fallback chain:
 --   1. Nampower 3.0.0+  -> GetUnitGUID(unit)            (preferred, works even on dead units)

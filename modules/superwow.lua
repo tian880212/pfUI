@@ -23,6 +23,13 @@ SlashCmdList["PFDLLSTATUS"] = function()
     chat:AddMessage("  |cffff0000Nampower|r: Not detected")
   end
 
+  -- ClassicAPI
+  if pfUI.api.HasClassicAPI() then
+    chat:AddMessage("  |cff00ff00ClassicAPI|r: Detected")
+  else
+    chat:AddMessage("  |cffff0000ClassicAPI|r: Not detected")
+  end
+
   -- Check if castbar exists for indicator positioning
   if pfUI.castbar and pfUI.castbar.player then
     chat:AddMessage("  |cff00ff00Castbar|r: Available for indicator anchoring")
@@ -35,6 +42,231 @@ SlashCmdList["PFDLLSTATUS"] = function()
     chat:AddMessage("  |cff00ff00Target frame|r: exists")
   else
     chat:AddMessage("  |cffff0000Target frame|r: NOT found")
+  end
+end
+
+-- 团队框架 debuff 诊断（临时）：实机打印 raidN 的 debuff 数据链，二分「数据层 vs 渲染层」。
+-- 用法：/pfraiddebuff [N]  （默认 N=1，即 raid1）
+SLASH_PFRAIDDEBUFF1 = "/pfraiddebuff"
+SlashCmdList["PFRAIDDEBUFF"] = function(msg)
+  local chat = DEFAULT_CHAT_FRAME
+  local n = tonumber(msg) or 1
+  local unit = "raid" .. n
+
+  chat:AddMessage("|cff33ffccpfUI|r: raid debuff 诊断 -> " .. unit)
+
+  -- 1) 单位是否存在 + GUID
+  if not UnitExists(unit) then
+    chat:AddMessage("  |cffff0000" .. unit .. " 不存在|r（不在队伍/团队里？）")
+    return
+  end
+  local guid = GetUnitGUID and GetUnitGUID(unit)
+  chat:AddMessage("  单位存在，GUID=" .. tostring(guid))
+
+  -- 2) 原生 UnitDebuff 返回（1.12 对 raidN 通常全 nil）
+  local nativeCount = 0
+  for i = 1, 8 do
+    local tex, cnt, dt = UnitDebuff(unit, i)
+    if tex then
+      nativeCount = nativeCount + 1
+      if nativeCount <= 3 then
+        chat:AddMessage("  原生 UnitDebuff(" .. unit .. "," .. i .. ")=" .. tostring(tex)
+          .. " 层=" .. tostring(cnt)
+          .. " dtype=" .. tostring(dt) .. "(" .. type(dt) .. ")")
+      end
+    end
+  end
+  chat:AddMessage("  原生 UnitDebuff 非空槽数 = " .. nativeCount .. "/8")
+
+  -- 2.5) GetUnitField 原始返回值（区分「返回 nil」vs「数组但 33-48 全空」）
+  if GetUnitField and guid then
+    local aur = GetUnitField(guid, "aura")
+    chat:AddMessage("  GetUnitField(aura) type=" .. type(aur))
+    if type(aur) == "table" then
+      local filled = 0
+      local first = nil
+      for s = 1, 48 do
+        local sid = aur[s]
+        if sid and tonumber(sid) and tonumber(sid) > 0 then
+          filled = filled + 1
+          if not first then first = s end
+        end
+      end
+      chat:AddMessage("  aura 数组非空槽数=" .. filled .. " 首个非空槽=" .. tostring(first))
+      -- 打印 33-48 减益区原始内容
+      local db = {}
+      for s = 33, 48 do
+        local sid = aur[s]
+        if sid and tonumber(sid) and tonumber(sid) > 0 then
+          db[table.getn(db) + 1] = s .. ":" .. tostring(sid)
+        end
+      end
+      chat:AddMessage("  减益区(33-48)=" .. (table.getn(db) > 0 and table.concat(db, " ") or "(空)"))
+      -- 打印 1-32 buff 区每个光环，用 ClassifyAuraSlot（含 auraFlags 标志位 0x8=减益）判定，
+      -- 确认 debuff 是否混在 1-32 区（Turtle 服槽位布局不标准）。
+      local lb2 = pfUI.api and pfUI.api.libdebuff
+      local clsFn = lb2 and lb2.ClassifyAuraSlot
+      local nameFn = GetSpellRecField
+      -- 取 auraFlags，按槽解码判减益位（权威客户端标志，与槽位无关）
+      local oflags = GetUnitField and GetUnitField(guid, "auraFlags")
+      local getFlag = lb2 and lb2.GetSlotFlag
+      local parts = {}
+      local dbParts = {}
+      for s = 1, 32 do
+        local sid = aur[s]
+        if sid and tonumber(sid) and tonumber(sid) > 0 then
+          local nm = nameFn and nameFn(tonumber(sid), "name") or "?"
+          local fl = getFlag and getFlag(oflags, s)
+          local flagTxt = fl and string.format("0x%X", fl) or "-"
+          local isDbf = false
+          if clsFn then
+            isDbf = clsFn(lb2, guid, s, tonumber(sid), nil, fl)
+          end
+          local tag = isDbf and "减益" or "增益"
+          parts[table.getn(parts) + 1] = s .. ":" .. tostring(sid) .. "[" .. tag .. "|位=" .. flagTxt .. "]"
+          if isDbf then
+            dbParts[table.getn(dbParts) + 1] = s .. ":" .. tostring(sid) .. "=" .. nm
+          end
+        end
+      end
+      chat:AddMessage("  buff区(1-32)=" .. (table.getn(parts) > 0 and table.concat(parts, " ") or "(空)"))
+      chat:AddMessage("  buff区·判为减益的=" .. (table.getn(dbParts) > 0 and table.concat(dbParts, " ") or "(无)"))
+    end
+  else
+    chat:AddMessage("  |cffff0000GetUnitField 缺失或 GUID 为 nil|r")
+  end
+
+  -- 3) libdebuff 兜底（GetDebuffSlotEntry）
+  local lb = pfUI.api and pfUI.api.libdebuff
+  if not lb then
+    chat:AddMessage("  |cffff0000libdebuff 未挂到 pfUI.api|r")
+    return
+  end
+  if not lb.GetDebuffSlotEntry then
+    chat:AddMessage("  |cffff0000libdebuff.GetDebuffSlotEntry 缺失|r")
+    return
+  end
+  local lbCount = 0
+  for i = 1, 24 do
+    local ent = lb:GetDebuffSlotEntry(unit, i)
+    if ent then
+      lbCount = lbCount + 1
+      if lbCount <= 5 then
+        chat:AddMessage("  libdebuff 槽" .. i .. " spellId=" .. tostring(ent.spellId)
+          .. " 名=" .. tostring(ent.spellName)
+          .. " 纹理=" .. tostring(ent.texture)
+          .. " 层=" .. tostring(ent.stacks))
+      end
+    end
+  end
+  chat:AddMessage("  libdebuff 兜底条目数 = " .. lbCount)
+
+  -- 4) 团队框 debuff 图标帧的实际状态（渲染层）
+  local frame = pfUI.uf and pfUI.uf.raid and pfUI.uf.raid[n]
+  if not frame then
+    chat:AddMessage("  |cffff0000pfUI.uf.raid[" .. n .. "] 帧不存在|r")
+    return
+  end
+  chat:AddMessage("  框架 " .. tostring(frame:GetName())
+    .. " label=" .. tostring(frame.label) .. " id=" .. tostring(frame.id))
+  if not frame.debuffs then
+    chat:AddMessage("  |cffff0000框架 debuffs 表为 nil（config.debuffs=off？）|r")
+  else
+    local shown = 0
+    for i = 1, 8 do
+      if frame.debuffs[i] then
+        local d = frame.debuffs[i]
+        local isShown = d:IsShown()
+        local tex = d.texture and d.texture:GetTexture()
+        local lvl = d:GetFrameLevel()
+        local alpha = d:GetAlpha()
+        local texAlpha = d.texture and d.texture:GetAlpha()
+        -- 边框颜色 + 纹理顶点色：定位「边框变灰白 / 图案发暗」的着色根因
+        local br, bg, bb, ba
+        if d.backdrop then
+          br, bg, bb, ba = d.backdrop:GetBackdropBorderColor()
+        end
+        local vr, vg, vb, va = d.texture and d.texture:GetVertexColor()
+        if isShown then shown = shown + 1 end
+        chat:AddMessage("  debuffs[" .. i .. "] shown=" .. tostring(isShown)
+          .. " tex=" .. tostring(tex)
+          .. " frameLevel=" .. tostring(lvl)
+          .. " alpha=" .. tostring(alpha)
+          .. " texAlpha=" .. tostring(texAlpha)
+          .. " parent=" .. tostring(d:GetParent() and d:GetParent():GetName()))
+        if isShown then
+          chat:AddMessage("    -> 边框色=" .. tostring(br) .. "," .. tostring(bg) .. "," .. tostring(bb) .. "," .. tostring(ba)
+            .. " 纹理顶点色=" .. tostring(vr) .. "," .. tostring(vg) .. "," .. tostring(vb) .. "," .. tostring(va)
+            .. " 纹理层=" .. tostring(d.texture and d.texture:GetDrawLayer()))
+        end
+      end
+    end
+    chat:AddMessage("  框架 debuff 图标显示数 = " .. shown)
+    chat:AddMessage("  config.debuffs=" .. tostring(frame.config and frame.config.debuffs)
+      .. " debufflimit=" .. tostring(frame.config and frame.config.debufflimit))
+
+    -- 5) 层级对照：谁盖住了 debuff 图标（都是 frame 的子帧，看各自 level 与 strata）
+    local function lvl(name, obj)
+      if not obj then return name .. "=nil" end
+      return name .. " lvl=" .. tostring(obj:GetFrameLevel())
+        .. " strata=" .. tostring(obj:GetFrameStrata())
+        .. " alpha=" .. tostring(obj:GetAlpha())
+    end
+    chat:AddMessage("  [层级对照]")
+    chat:AddMessage("    " .. lvl("frame", frame))
+    chat:AddMessage("    " .. lvl("hp", frame.hp))
+    if frame.hp then chat:AddMessage("    " .. lvl("hp.bar", frame.hp.bar)) end
+    chat:AddMessage("    " .. lvl("power", frame.power))
+    if frame.power then chat:AddMessage("    " .. lvl("power.bar", frame.power.bar)) end
+    chat:AddMessage("    " .. lvl("texts", frame.texts))
+    if frame.debuffs and frame.debuffs[1] then
+      chat:AddMessage("    " .. lvl("debuffs[1]", frame.debuffs[1]))
+      if frame.debuffs[1].texture then
+        chat:AddMessage("    debuffs[1].texture strata=" .. tostring(frame.debuffs[1].texture:GetDrawLayer()))
+      end
+    end
+    if frame.buffs and frame.buffs[1] then
+      chat:AddMessage("    " .. lvl("buffs[1]", frame.buffs[1]))
+    end
+
+    -- 6) SetFrameLevel 映射探测：临时设几个值读回 GetFrameLevel，摸清 ClassicAPI 下的层级规则
+    --   （设完立即恢复原值，不污染显示状态）。用于确定 debuff 图标要设多少才能盖过血条。
+    if frame.debuffs and frame.debuffs[1] and frame.hp and frame.hp.bar then
+      local d1 = frame.debuffs[1]
+      local origLvl = d1:GetFrameLevel()
+      local hpBarLvl = frame.hp.bar:GetFrameLevel()
+      local baseLvl = frame:GetFrameLevel()
+      chat:AddMessage("  [层级映射探测] 父帧lvl=" .. tostring(baseLvl)
+        .. " 血条hp.bar lvl=" .. tostring(hpBarLvl)
+        .. " debuffs[1]当前lvl=" .. tostring(origLvl))
+      local probes = { baseLvl, baseLvl + 8, baseLvl + 12, baseLvl + 16, baseLvl + 20, baseLvl + 24 }
+      local out = {}
+      for pi = 1, table.getn(probes) do
+        local pv = probes[pi]
+        d1:SetFrameLevel(pv)
+        local got = d1:GetFrameLevel()
+        out[table.getn(out) + 1] = pv .. "->" .. tostring(got)
+      end
+      chat:AddMessage("    映射(SetFrameLevel->GetFrameLevel): " .. table.concat(out, "  "))
+      d1:SetFrameLevel(origLvl)
+      chat:AddMessage("    已恢复原值 " .. tostring(origLvl))
+
+      -- 7) 决定性实验：定位「SetFrameLevel(12) 为何最终变成 8」
+      --   a. SetFrameLevel(12) 读回，确认运行时设 12 是否有效
+      --   b. SetNormalTexture(nil) 后读回，验证 Button 的 normal 纹理清除是否重置 level
+      --   c. 再次 SetFrameLevel(12) 读回，确认能否稳定设回 12
+      d1:SetFrameLevel(12)
+      local vA = d1:GetFrameLevel()
+      d1:SetNormalTexture(nil)
+      local vB = d1:GetFrameLevel()
+      d1:SetFrameLevel(12)
+      local vC = d1:GetFrameLevel()
+      chat:AddMessage("  [12为何变8实验] SetFrameLevel(12)后=" .. tostring(vA)
+        .. " 再SetNormalTexture(nil)后=" .. tostring(vB)
+        .. " 再SetFrameLevel(12)后=" .. tostring(vC))
+      d1:SetFrameLevel(origLvl)
+      chat:AddMessage("    已恢复原值 " .. tostring(origLvl))
+    end
   end
 end
 

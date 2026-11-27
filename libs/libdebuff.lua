@@ -577,6 +577,48 @@ function libdebuff:GetSpellPolarity(spellId)
   return pol
 end
 
+-- C_UnitAuras 权威极性兜底（ClassicAPI）。返回 1=减益 / 0=增益 / nil=判不出（无 DLL、
+-- 无 token、光环不在列、或 isHarmful 缺字段）。只作 ClassifyAuraSlot 里 ③ 判不出时的兜底，
+-- 不是主判据，所以不进热路径。
+-- ⛔ 挂 libdebuff 表字段而非顶层 local：本文件主 OnEvent 闭包 upvalue 已接近 32 上限，
+--    新增顶层 local 会令整文件加载失败（buff/debuff 全失效）。
+libdebuff.ClassicHarmful = function(guid, spellId)
+  if not guid or type(guid) ~= "string" then return nil end
+  if not spellId or type(spellId) ~= "number" or spellId <= 0 then return nil end
+
+  -- 惰性探测：首次调用才 type 检查，结果缓存到 libdebuff 表字段（不占 upvalue，且与
+  -- GetSpellDurationSec 的 _gdsEnabled 缓存风格一致；函数属性在 1.12 虽可挂但仿真器不支持）。
+  if libdebuff._classicHarmfulProbed == nil then
+    libdebuff._classicHarmfulProbed = true
+    local C_UA = _G.C_UnitAuras
+    if type(C_UA) ~= "table" and type(_G.ClassicAPI) == "table" then
+      C_UA = _G.ClassicAPI.C_UnitAuras
+    end
+    libdebuff._classicHarmfulGetAura = (type(C_UA) == "table" and type(C_UA.GetUnitAuraBySpellID) == "function")
+      and C_UA.GetUnitAuraBySpellID or false
+    libdebuff._classicHarmfulToken = (type(_G.UnitTokenFromGUID) == "function")
+      and _G.UnitTokenFromGUID
+      or (type(_G.ClassicAPI) == "table" and type(_G.ClassicAPI.UnitTokenFromGUID) == "function")
+        and _G.ClassicAPI.UnitTokenFromGUID or false
+  end
+
+  local getAura = libdebuff._classicHarmfulGetAura
+  local tokFn = libdebuff._classicHarmfulToken
+  if not getAura or not tokFn then return nil end
+
+  -- GUID→token 反查（ClassicAPI 提供）。返回不稳定（多 token 同 GUID / 队伍变化会漂移），
+  -- 但这里只「拿 token 立即查一次」不缓存，漂移无影响。
+  local ok, token = pcall(tokFn, guid)
+  if not ok or not token or type(token) ~= "string" then return nil end
+
+  local ok2, data = pcall(getAura, token, spellId)
+  if not ok2 or type(data) ~= "table" then return nil end
+  -- isHarmful 是布尔权威极性；字段缺省时返回 nil（不误判）
+  if data.isHarmful == true then return 1 end
+  if data.isHarmful == false then return 0 end
+  return nil
+end
+
 -- 判定「buff 区（aura 1-32）某个槽位上的法术是不是溢出减益」。
 -- 返回 isDebuff, sourceLabel（source 仅用于 /libdebugstats target 显示判定依据）。
 -- 本函数是**唯一**的归类点：显示层（IsBuffSlotDebuff → map.overflowAuraSlots）与诊断命令
@@ -619,6 +661,14 @@ function libdebuff:ClassifyAuraSlot(guid, auraSlot, spellId, overflowPossible, a
   local pol = libdebuff:GetSpellPolarity(spellId)
   if pol == 1 then verdict[spellId] = 1; return true, "极性·减益" end
   if pol == 0 then verdict[spellId] = 0; return false, "极性·增益" end
+
+  -- ③b C_UnitAuras 权威极性（ClassicAPI 兜底）。仅当 ③ GetSpellPolarity 判不出（-1）时才查：
+  --    C_UnitAuras 的 isHarmful 是客户端按真实极性写死的位，与槽位、战斗状态都无关，比④名字库
+  --    强得多。代价是「GUID→token 反查 + 按 spellId 直查光环」各一次，但只有走到这里（判不出）
+  --    才触发，不进热路径。结果写入 verdict 单调固化（只正向、不翻转），与③一致。
+  local cPol = libdebuff:ClassicHarmful(guid, spellId)
+  if cPol == 1 then verdict[spellId] = 1; return true, "C_UnitAuras·减益" end
+  if cPol == 0 then verdict[spellId] = 0; return false, "C_UnitAuras·增益" end
 
   -- ④ 弱证据：名字库。该表实为「带时长光环」大杂烩（含 荆棘术/奥术智慧/卷轴 buff 等
   --    NPC 真 buff），所以必须由"该目标曾出现过溢出"的闩锁把门，否则 buff 会被推进 debuff 行。
