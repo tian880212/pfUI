@@ -2115,6 +2115,7 @@ local light = {
 			["uneven"] = "Down",
 		},
 		["keydown"] = "1",
+		["itembind"] = "0",
 		["druidstealth"] = "1",
 		["font"] = "Fonts\\ARIALN.TTF",
 		["bar7"] = {
@@ -5529,6 +5530,7 @@ local lightH = {
 			["hide_time"] = "3",
 		},
 		["keydown"] = "1",
+		["itembind"] = "0",
 		["pagemasterctrl"] = "0",
 		["font"] = "Fonts\\ARIALN.TTF",
 		["bar7"] = {

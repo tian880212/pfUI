@@ -3037,8 +3037,50 @@ pfUI:RegisterModule("actionbar", "vanilla:tbc", function ()
   end
 
   -- Map Keybinds to button clicks
+  -- ⛔ itembind 开关：光标持有物品时按动作条键（如 1），客户端 C 层会把物品放到对应动作格
+  -- （覆盖原技能）。此开关关闭时，在按键入口检测 CursorHasItem() 并把物品放回原位，阻断放置。
+  --
+  -- 记录物品原位：hook 全局 PickupContainerItem，玩家从背包拾起物品时记下 bag/slot。
+  -- 拦截放回时用 PickupContainerItem(bag, slot) 精确放回原位（而非 PutItemInBackpack 塞空位导致移位）。
+  -- ⛔ 状态挂 pfUI.bars 表字段（不新增模块级 upvalue，避免超出 Lua 5.0 的 32 upvalue 限制）。
+  pfUI.bars.pfItemOrigin = { bag = nil, slot = nil }
+  pfUI.bars.pfItemPlacing = false -- 拦截放回期间置真，避免 hook 又把"放回"误记为"拾起"
+  do
+    local pfOrigPickupContainerItem = _G.PickupContainerItem
+    function _G.PickupContainerItem(bag, slot)
+      if not pfUI.bars.pfItemPlacing then
+        -- 玩家主动拾起（或拖拽）时记录原位；放回动作不记录
+        if not CursorHasItem() then
+          pfUI.bars.pfItemOrigin.bag = bag
+          pfUI.bars.pfItemOrigin.slot = slot
+        end
+      end
+      return pfOrigPickupContainerItem(bag, slot)
+    end
+  end
+
   function _G.pfActionButton(slot, slfcast, opt)
     if ChatFrameEditBox:IsShown() then return end
+
+    -- 诊断：记录最近一次按键时光标是否持有物品（/pfitembind 查看，用于确认拦截是否命中）
+    pfUI.bars.lastkeyhaditem = CursorHasItem()
+
+    -- 光标持有物品 + 按键：按 itembind 开关决定是否放物品到动作条
+    if CursorHasItem() and C.bars.itembind ~= "1" then
+      -- 精确放回原位；若原位已失效则兜底放回背包（避免丢失物品，绝不 ClearCursor 丢弃）
+      local origin = pfUI.bars.pfItemOrigin
+      if origin.bag and origin.slot then
+        pfUI.bars.pfItemPlacing = true
+        PickupContainerItem(origin.bag, origin.slot)
+        pfUI.bars.pfItemPlacing = false
+        if CursorHasItem() then PutItemInBackpack() end -- 原位被占等异常时兜底塞回背包
+      else
+        PutItemInBackpack()
+      end
+      origin.bag = nil
+      origin.slot = nil
+      return
+    end
 
     local bar, button = 1, slot
 
@@ -3055,6 +3097,16 @@ pfUI:RegisterModule("actionbar", "vanilla:tbc", function ()
       frame.slfcast = slfcast
       frame:Click()
     end
+  end
+
+  -- /pfitembind 诊断：查看 itembind 开关状态 + 最近一次按键时光标是否持物
+  _G["SLASH_PFITEMBIND1"] = "/pfitembind"
+  SlashCmdList["PFITEMBIND"] = function(msg)
+    local state = (C.bars.itembind == "1") and "开启" or "关闭"
+    local had = pfUI.bars.lastkeyhaditem
+    local hadtxt = (had == nil) and "尚未记录（还没按过动作条键）" or (had and "是（拦截命中）" or "否（正常施放/未持物）")
+    DEFAULT_CHAT_FRAME:AddMessage("|cff33ffccpfUI|r: 按键绑定物品到动作条 = " .. state
+      .. " | 最近一次按键时光标持物: " .. hadtxt)
   end
 
   -- Set keybinds to all actionbuttons

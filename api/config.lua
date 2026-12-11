@@ -887,6 +887,7 @@ function pfUI:LoadConfig()
   end
 
   pfUI:UpdateConfig("bars",       nil,           "keydown",          "0")
+  pfUI:UpdateConfig("bars",       nil,           "itembind",         "0")
   pfUI:UpdateConfig("bars",       nil,           "altself",          "0")
   pfUI:UpdateConfig("bars",       nil,           "rightself",        "0")
   pfUI:UpdateConfig("bars",       nil,           "animation",        "zoomfade")
@@ -1764,6 +1765,15 @@ function pfUI:MigrateConfig()
         }
       end
     end
+  end
+
+  -- 按键绑定物品到动作条（itembind）：默认值从 "1"（开启）改为 "0"（关闭）。
+  -- ⛔ UpdateConfig 只补缺失键、永不覆盖已有键，光改默认值对存量角色无效，
+  --    必须这里定向把遗留的旧默认 "1" 折成 "0"。幂等：改完就是 "0"。
+  --    版本门控 checkversion(8,57,0)：8.57.0 期间幂等重跑（无害）；一旦 bump 到
+  --    8.57.1 以上自动失效，届时用户手动开启的 "1" 才会被保留。
+  if checkversion(8, 57, 0) and pfUI_config.bars and pfUI_config.bars.itembind == "1" then
+    pfUI_config.bars.itembind = "0"
   end
 
 

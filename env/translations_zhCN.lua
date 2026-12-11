@@ -122,6 +122,7 @@ pfUI_translation["zhCN"] = {
   ["Bar Background"] = "动作条背景",
   ["Bar Texture"] = "条纹理",
   ["Battleground Statistics"] = "战场统计",
+  ["Bind Item To Actionbar"] = "按键绑定物品到动作条",
   ["Blacklist"] = "黑名单",
   ["Blinding Powder"] = "致盲粉",
   ["Blue Border On Friendly Players"] = "显示友方玩家蓝色边框",

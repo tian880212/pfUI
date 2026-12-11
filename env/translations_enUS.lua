@@ -63,6 +63,7 @@ pfUI_translation["enUS"] = {
   ["Bar Background"] = nil,
   ["Bar Texture"] = nil,
   ["Battleground Statistics"] = nil,
+  ["Bind Item To Actionbar"] = nil,
   ["Blacklist"] = nil,
   ["Blinding Powder"] = nil,
   ["Blue Border On Friendly Players"] = nil,
